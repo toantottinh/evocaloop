@@ -9,8 +9,10 @@ import {
   markDailyNewIntroduced,
   getLearnSessionQueue,
   getVocabularyStats,
+  getUserWeeklyNewSettings,
+  updateUserWeeklyLastSet,
 } from '../services/learning.service.js';
-import { DEFAULT_DAILY_NEW_LIMIT, selectNewWordsForToday } from '../services/quota.service.js';
+import { DEFAULT_DAILY_NEW_LIMIT, selectNewWordsForToday, isWeekdayToday } from '../services/quota.service.js';
 import { useLearning } from './useLearning.js';
 import { RATING, computeSrsPayload } from '../services/srs.service.js';
 import { normalizeTypingAnswer } from '../utils/normalizeTypingAnswer.js';
@@ -361,6 +363,7 @@ export function useLearningSession(setId) {
     // Parameters from caller: learnMode (state), setId (if omitted → whole vocab).
     let dailyNewLimit = DEFAULT_DAILY_NEW_LIMIT;
     let introducedTodayIds = [];
+    let weeklySettings = null;
     if (user) {
       const limitRes = await getUserDailyNewLimit(user.id);
       dailyNewLimit = limitRes?.value ?? DEFAULT_DAILY_NEW_LIMIT;
@@ -371,6 +374,21 @@ export function useLearningSession(setId) {
       }
       introducedTodayIds = progRes?.data ?? [];
       setIntroducedTodaySet(new Set(introducedTodayIds));
+
+      // Load cài đặt "Từ mới mỗi tuần" của user.
+      const weeklyRes = await getUserWeeklyNewSettings(user.id);
+      if (!weeklyRes?.error) {
+        weeklySettings = weeklyRes?.data ?? null;
+      }
+
+      // Ghi nhớ bộ đang học để lần học tổng thể có thể chọn bộ kế tiếp.
+      if (setId && setId !== 'all') {
+        const { error: lastSetError } = await updateUserWeeklyLastSet(user.id, setId);
+        if (lastSetError && import.meta.env.DEV) {
+          console.warn('[useLearningSession] updateUserWeeklyLastSet error:', lastSetError);
+        }
+      }
+
     }
 
     try {
@@ -379,6 +397,7 @@ export function useLearningSession(setId) {
         setId,
         dailyNewLimit,
         introducedTodayCount: introducedTodayIds.length,
+        weeklySettings,
       });
 
       if (queueError) {

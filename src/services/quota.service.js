@@ -92,3 +92,104 @@ export function selectNewWordsForToday(newWords, dailyNewLimit, introducedTodayI
   const remaining = Math.max(0, limit - introduced.size);
   return available.slice(0, Math.max(0, remaining));
 }
+
+/** Key under which weekly NEW settings are persisted in `user_settings`. */
+export const WEEKLY_NEW_SETTINGS_KEY = 'weekly_new_settings';
+
+/** Key under which the last set the user studied is persisted (for weekly "next sets" mode). */
+export const WEEKLY_LAST_SET_KEY = 'weekly_last_set_id';
+
+/** Maximum quantity for weekly NEW settings. */
+export const WEEKLY_NEW_MAX = 100;
+
+/** Weekday labels: 1 = Thứ 2 (Mon), ..., 7 = Chủ Nhật (Sun). */
+export const WEEKDAY_LABELS = {
+  1: 'Thứ 2',
+  2: 'Thứ 3',
+  3: 'Thứ 4',
+  4: 'Thứ 5',
+  5: 'Thứ 6',
+  6: 'Thứ 7',
+  7: 'Chủ Nhật',
+};
+
+/**
+ * Resolve weekly NEW settings from a raw `user_settings.value_jsonb`.
+ * Falls back to safe defaults (disabled) when absent/invalid.
+ * @param {*} value - raw value from user_settings.value_jsonb
+ * @returns {{ enabled: boolean, weekday: number|null, mode: 'by_set'|'by_word'|null, quantity: number|null }}
+ */
+export function resolveWeeklyNewSettings(value) {
+  const defaults = { enabled: false, weekday: null, mode: null, quantity: null };
+  if (value == null) return defaults;
+  const raw = typeof value === 'object' && value !== null ? value : {};
+  const enabled = Boolean(raw.enabled);
+  const weekday = raw.weekday != null ? Number(raw.weekday) : null;
+  const mode = raw.mode === 'by_set' || raw.mode === 'by_word' ? raw.mode : null;
+  const quantity = raw.quantity != null ? Number(raw.quantity) : null;
+  return {
+    enabled,
+    weekday: Number.isFinite(weekday) && weekday >= 1 && weekday <= 7 ? Math.round(weekday) : null,
+    mode,
+    quantity: Number.isFinite(quantity) && quantity >= 0 ? Math.min(Math.round(quantity), WEEKLY_NEW_MAX) : null,
+  };
+}
+
+/** Get the Vietnamese label for a weekday number (1-7). @returns {string} */
+export function getWeekdayLabel(weekday) {
+  return WEEKDAY_LABELS[weekday] || '';
+}
+
+/**
+ * Check if today (Vietnam business date) matches the selected weekday.
+ * Weekday: 1 = Thứ 2 (Mon), ..., 7 = Chủ Nhật (Sun).
+ * @param {number} weekday - 1-7
+ * @returns {boolean}
+ */
+export function isWeekdayToday(weekday) {
+  if (!Number.isInteger(weekday) || weekday < 1 || weekday > 7) return false;
+  const weekdayName = new Intl.DateTimeFormat('en-US', {
+    weekday: 'short',
+    timeZone: BUSINESS_TIMEZONE,
+  }).format(new Date());
+  const weekdayNumbers = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
+  return weekdayNumbers[weekdayName] === weekday;
+}
+
+/**
+ * Select up to `count` set IDs after the last studied set, wrapping to the
+ * beginning when the end of the prioritized list is reached.
+ * @param {Array<string|number>} prioritizedSetIds
+ * @param {string|number|null} lastSetId
+ * @param {number} [count=1]
+ * @returns {Array<string|number>}
+ */
+export function selectNextSetIds(prioritizedSetIds, lastSetId, count = 1) {
+  const setIds = prioritizedSetIds || [];
+  if (setIds.length === 0 || !Number.isInteger(count) || count <= 0) return [];
+
+  const lastIndex = lastSetId == null
+    ? -1
+    : setIds.findIndex((id) => String(id) === String(lastSetId));
+  const startIndex = lastIndex < 0 ? 0 : (lastIndex + 1) % setIds.length;
+  return Array.from(
+    { length: Math.min(count, setIds.length) },
+    (_, index) => setIds[(startIndex + index) % setIds.length],
+  );
+}
+
+/**
+ * Keep weekly NEW words in the session while preserving the due/learning order.
+ * When the session is full, the lowest-priority existing words remain queued
+ * for a later session.
+ * @param {Array} existingWords
+ * @param {Array} weeklyNewWords
+ * @param {number} sessionSize
+ * @returns {Array}
+ */
+export function mergeWeeklyNewWords(existingWords, weeklyNewWords, sessionSize) {
+  const maxSize = Math.max(0, Math.floor(Number(sessionSize) || 0));
+  const newWords = (weeklyNewWords || []).slice(0, maxSize);
+  const existingSlots = maxSize - newWords.length;
+  return [...(existingWords || []).slice(0, existingSlots), ...newWords];
+}

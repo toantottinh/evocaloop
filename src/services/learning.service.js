@@ -8,6 +8,14 @@ import {
   resolveDailyNewLimit,
   getDailyDateKey,
   selectNewWordsForToday,
+  WEEKLY_NEW_SETTINGS_KEY,
+  WEEKLY_NEW_MAX,
+  WEEKLY_LAST_SET_KEY,
+  resolveWeeklyNewSettings,
+  getWeekdayLabel,
+  isWeekdayToday,
+  selectNextSetIds,
+  mergeWeeklyNewWords,
 } from './quota.service.js';
 
 // Re-export the pure daily-new-limit helpers so callers import from one place.
@@ -18,6 +26,16 @@ export {
   resolveDailyNewLimit,
   getDailyDateKey,
   selectNewWordsForToday,
+};
+
+// Re-export the pure weekly NEW settings helpers.
+export {
+  WEEKLY_NEW_SETTINGS_KEY,
+  WEEKLY_NEW_MAX,
+  resolveWeeklyNewSettings,
+  getWeekdayLabel,
+  isWeekdayToday,
+  selectNextSetIds,
 };
 
 /**
@@ -48,7 +66,7 @@ export const MASTERY_MIN = 0;
 export const MASTERY_MAX = 5;
 
 /** Giới hạn queue review mặc định. */
-export const REVIEW_QUEUE_LIMIT = 50;
+export const REVIEW_QUEUE_LIMIT = 100;
 
 /** Số lần flashcard tối thiểu trước khi chuyển sang typing. */
 export const FLASHCARD_REVIEWS_THRESHOLD = 2;
@@ -194,7 +212,7 @@ export async function recordLearningResult({ userId, wordSenseId, correct, ratin
 
 /**
  * Lấy danh sách từ đến hạn ôn tập của user (review_due_at <= now).
- * Chỉ lấy từ thuộc user hiện tại, giới hạn mặc định 50 từ, ưu tiên quá hạn lâu nhất.
+ * Chỉ lấy từ thuộc user hiện tại, giới hạn mặc định 100 từ, ưu tiên quá hạn lâu nhất.
  * @param {string} userId
  * @param {number} limit
  */
@@ -394,7 +412,7 @@ async function fetchProgressRows(selectText, userId, limit) {
 
 /**
  * Lấy danh sách từ đến hạn ôn tập của user (review_due_at <= now).
- * Chỉ lấy từ thuộc user hiện tại, giới hạn mặc định 50 từ, ưu tiên quá hạn lâu nhất.
+ * Chỉ lấy từ thuộc user hiện tại, giới hạn mặc định 100 từ, ưu tiên quá hạn lâu nhất.
  * @param {string} userId
  * @param {number} limit
  */
@@ -549,12 +567,41 @@ export async function getLearnSessionQueue(userId, options) {
     learnMode = 'LIMITED',
     dailyNewLimit = DEFAULT_DAILY_NEW_LIMIT,
     introducedTodayCount = 0,
-    sessionSize = 50,
+    sessionSize = REVIEW_QUEUE_LIMIT,
     setId: rawSetId = null, // Renamed to avoid conflict with effectiveSetId
+    weeklySettings = null, // { enabled, weekday, mode, quantity }
   } = options;
 
   let finalQueue = [];
   let error = null;
+
+  // --- Weekly NEW settings policy (user-selected answer: option 1) ---
+  // Nếu bật "Từ mới mỗi tuần" và hôm nay KHÔNG phải thứ được chọn → không cho từ mới hôm nay (giới hạn NEW = 0).
+  // Nếu hôm nay là thứ được chọn:
+  //   - 'by_word': quantity là số lượng từ mới tối đa muốn lấy hôm nay.
+  //   - 'by_set': luôn lấy 1 BỘ TIẾP THEO từ bộ đang học (theo priority ASC). Không cần nhập số.
+  //   - Cả hai đều bị chặt thêm bởi giới hạn từ mới mỗi ngày.
+  let effectiveDailyLimit = dailyNewLimit;
+  let maxNewSets = null;
+  const weeklyEnabled = weeklySettings?.enabled === true;
+  const weeklyBySetToday =
+    weeklyEnabled &&
+    isWeekdayToday(weeklySettings.weekday) &&
+    weeklySettings.mode === 'by_set';
+  if (weeklyEnabled) {
+    if (!isWeekdayToday(weeklySettings.weekday)) {
+      effectiveDailyLimit = 0; // hôm nay không phải ngày từ mới → khóa NEW
+    } else if (weeklySettings.mode === 'by_word' && weeklySettings.quantity != null) {
+      effectiveDailyLimit = Math.min(
+        effectiveDailyLimit,
+        introducedTodayCount + weeklySettings.quantity,
+      );
+    } else if (weeklySettings.mode === 'by_set') {
+      maxNewSets = 1; // luôn 1 bộ tiếp theo
+    } else {
+      effectiveDailyLimit = 0;
+    }
+  }
 
   try {
     // --- Step 1: Fetch DUE words ---
@@ -609,14 +656,18 @@ export async function getLearnSessionQueue(userId, options) {
     //                 (computeSrsUpdate → NEW→learning→review) and is then
     //                 re-served via LEARNING/DUE on later reloads — it never
     //                 "disappears" from SRS.
-    const unlimited = learnMode !== 'LIMITED';
+    const unlimited = learnMode !== 'LIMITED' && !weeklyEnabled;
     const finalNewLimit = unlimited
       ? null
-      : Math.min(remainingSize, Math.max(0, dailyNewLimit - introducedTodayCount));
+      : Math.min(
+          weeklyEnabled ? sessionSize : remainingSize,
+          Math.max(0, effectiveDailyLimit - introducedTodayCount),
+        );
 
-    if (unlimited || (remainingSize > 0 && finalNewLimit > 0)) {
+    if (unlimited || finalNewLimit > 0) {
         let prioritizedSetIds = [];
-        if (effectiveSetId) { // Use effectiveSetId
+        let selectedNewWords;
+        if (effectiveSetId && !weeklyBySetToday) { // Use effectiveSetId
             prioritizedSetIds = [effectiveSetId]; // Use effectiveSetId
         } else {
             // Fetch user's set priorities to order new cards
@@ -634,39 +685,81 @@ export async function getLearnSessionQueue(userId, options) {
             if(setsError) throw setsError;
 
             // Merge priorities (missing entry => appended last, priority 999)
-            // and sort deterministically: priority ASC, created_at ASC, id ASC.
             const prioMap = new Map((priorities || []).map(p => [p.set_id, p.learn_priority]));
             const allSetIdsWithPrio = (allSets || []).map(s => ({
               id: s.id,
               created_at: s.created_at || '',
               priority: prioMap.get(s.id) ?? 999,
             }));
-            allSetIdsWithPrio.sort((a, b) => {
-              if (a.priority !== b.priority) return a.priority - b.priority;
-              const ta = new Date(a.created_at || 0).getTime() || 0;
-              const tb = new Date(b.created_at || 0).getTime() || 0;
-              if (ta !== tb) return ta - tb;
-              return String(a.id).localeCompare(String(b.id));
-            });
 
-            prioritizedSetIds = allSetIdsWithPrio.map(s => s.id);
+            // Weekly 'by_set' mode: choose the set after the current/last studied set.
+            if (weeklyBySetToday && maxNewSets != null) {
+              allSetIdsWithPrio.sort((a, b) => {
+                if (a.priority !== b.priority) return a.priority - b.priority;
+                const ta = new Date(a.created_at || 0).getTime() || 0;
+                const tb = new Date(b.created_at || 0).getTime() || 0;
+                if (ta !== tb) return ta - tb;
+                return String(a.id).localeCompare(String(b.id));
+              });
+
+              let lastSetId = effectiveSetId;
+              if (!lastSetId) {
+                const { data, error: lastSetError } = await getUserWeeklyLastSet(userId);
+                if (lastSetError) throw lastSetError;
+                lastSetId = data;
+              }
+              const orderedSetIds = allSetIdsWithPrio.map((set) => set.id);
+              const candidateSetIds = selectNextSetIds(
+                orderedSetIds,
+                lastSetId,
+                orderedSetIds.length,
+              );
+              const excludedIds = Array.from(currentIds);
+              for (const candidateSetId of candidateSetIds) {
+                const { data: candidateWords, error: candidateError } = await getNewWords(
+                  userId,
+                  [candidateSetId],
+                  finalNewLimit,
+                  excludedIds,
+                );
+                if (candidateError) throw candidateError;
+                if (candidateWords?.length) {
+                  prioritizedSetIds = [candidateSetId];
+                  selectedNewWords = candidateWords;
+                  break;
+                }
+              }
+            } else {
+              // Mặc định: sắp xếp theo priority ASC, created_at ASC, id ASC.
+              allSetIdsWithPrio.sort((a, b) => {
+                if (a.priority !== b.priority) return a.priority - b.priority;
+                const ta = new Date(a.created_at || 0).getTime() || 0;
+                const tb = new Date(b.created_at || 0).getTime() || 0;
+                if (ta !== tb) return ta - tb;
+                return String(a.id).localeCompare(String(b.id));
+              });
+              prioritizedSetIds = allSetIdsWithPrio.map(s => s.id);
+            }
         }
 
         if (prioritizedSetIds.length > 0) {
-            const { data: newWords, error: newWordsError } = await getNewWords(
-                userId,
-                prioritizedSetIds,
-                finalNewLimit,
-                Array.from(currentIds)
-            );
-            if (newWordsError) throw newWordsError;
+            const existingQueue = finalQueue;
+            let newWords = selectedNewWords;
+            if (!newWords) {
+              const { data, error: newWordsError } = await getNewWords(
+                  userId,
+                  prioritizedSetIds,
+                  finalNewLimit,
+                  Array.from(currentIds)
+              );
+              if (newWordsError) throw newWordsError;
+              newWords = data;
+            }
 
-            (newWords || []).forEach((word) => {
-                if (!currentIds.has(word.id)) {
-                    finalQueue.push(word);
-                    currentIds.add(word.id);
-                }
-            });
+            const admittedNewWords = (newWords || []).filter((word) => !currentIds.has(word.id));
+            finalQueue = weeklyEnabled
+              ? mergeWeeklyNewWords(existingQueue, admittedNewWords, sessionSize)
+              : [...existingQueue, ...admittedNewWords];
         }
     }
 
@@ -879,6 +972,91 @@ export async function updateDailyNewLimit(userId, value) {
 }
 
 /**
+ * Read the user's weekly NEW settings from `user_settings`.
+ * Missing row / unconfigured user → disabled defaults.
+ * @param {string} userId
+ * @returns {Promise<{ data: { enabled, weekday, mode, quantity } | null, error: object|null }>}
+ */
+export async function getUserWeeklyNewSettings(userId) {
+  if (!userId) return { data: null, error: null };
+  try {
+    const { data, error } = await supabase
+      .from('user_settings')
+      .select('value_jsonb')
+      .eq('user_id', userId)
+      .eq('key', WEEKLY_NEW_SETTINGS_KEY)
+      .maybeSingle();
+    if (error && error.code !== 'PGRST116') throw error;
+    return { data: resolveWeeklyNewSettings(data?.value_jsonb), error: null };
+  } catch (e) {
+    return { data: null, error: e };
+  }
+}
+
+/**
+ * Persist the user's weekly NEW settings (idempotent upsert).
+ * @param {string} userId
+ * @param {{ enabled: boolean, weekday: number|null, mode: 'by_set'|'by_word'|null, quantity: number|null }} settings
+ * @returns {Promise<{ error: object|null }>}
+ */
+export async function updateUserWeeklyNewSettings(userId, settings) {
+  if (!userId) return { error: { message: 'Thiếu userId.' } };
+  try {
+    const { error } = await supabase
+      .from('user_settings')
+      .upsert(
+        { user_id: userId, key: WEEKLY_NEW_SETTINGS_KEY, value_jsonb: settings },
+        { onConflict: 'user_id,key' }
+      );
+    return { error: error ?? null };
+  } catch (e) {
+    return { error: e };
+  }
+}
+
+/**
+ * Read the last set the user studied (for weekly "next set" mode).
+ * @param {string} userId
+ * @returns {Promise<{ data: string|null, error: object|null }>}
+ */
+export async function getUserWeeklyLastSet(userId) {
+  if (!userId) return { data: null, error: null };
+  try {
+    const { data, error } = await supabase
+      .from('user_settings')
+      .select('value_jsonb')
+      .eq('user_id', userId)
+      .eq('key', WEEKLY_LAST_SET_KEY)
+      .maybeSingle();
+    if (error && error.code !== 'PGRST116') throw error;
+    return { data: data?.value_jsonb ?? null, error: null };
+  } catch (e) {
+    return { data: null, error: e };
+  }
+}
+
+/**
+ * Persist the last set the user studied (idempotent upsert).
+ * @param {string} userId
+ * @param {string|null} setId
+ * @returns {Promise<{ error: object|null }>}
+ */
+export async function updateUserWeeklyLastSet(userId, setId) {
+  if (!userId) return { error: { message: 'Thiếu userId.' } };
+  try {
+    const { error } = await supabase
+      .from('user_settings')
+      .upsert(
+        { user_id: userId, key: WEEKLY_LAST_SET_KEY, value_jsonb: setId },
+        { onConflict: 'user_id,key' }
+      );
+    return { error: error ?? null };
+  } catch (e) {
+    return { error: e };
+  }
+}
+
+/**
  * Lấy thống kê vốn từ của người dùng (tổng số, đang học).
  * @param {string} userId
  * @returns {Promise<{ data: { total_count: number, learning_count: number } | null, error: object | null }>}
@@ -891,7 +1069,7 @@ export async function getVocabularyStats(userId) {
     // instead of the separate get_user_vocabulary_stats RPC.  The RPC could
     // silently return 0/0 when the function was undeployed or lacked
     // execution privileges, while getLearnSessionQueue still found review
-    // cards from user_progress — causing the "0/50" mismatch.
+    // cards from user_progress — causing the "0/100" mismatch.
     const [vocabRes, progRes] = await Promise.all([
       supabase
         .from('user_vocabulary')
