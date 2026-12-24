@@ -99,6 +99,9 @@ export const WEEKLY_NEW_SETTINGS_KEY = 'weekly_new_settings';
 /** Key under which the last set the user studied is persisted (for weekly "next sets" mode). */
 export const WEEKLY_LAST_SET_KEY = 'weekly_last_set_id';
 
+/** Key under which the daily by-set selection is persisted. */
+export const WEEKLY_BY_SET_DAY_KEY = 'weekly_by_set_day';
+
 /** Maximum quantity for weekly NEW settings. */
 export const WEEKLY_NEW_MAX = 100;
 

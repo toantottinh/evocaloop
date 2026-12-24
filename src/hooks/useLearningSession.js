@@ -10,7 +10,6 @@ import {
   getLearnSessionQueue,
   getVocabularyStats,
   getUserWeeklyNewSettings,
-  updateUserWeeklyLastSet,
 } from '../services/learning.service.js';
 import { DEFAULT_DAILY_NEW_LIMIT, selectNewWordsForToday, isWeekdayToday } from '../services/quota.service.js';
 import { useLearning } from './useLearning.js';
@@ -379,14 +378,6 @@ export function useLearningSession(setId) {
       const weeklyRes = await getUserWeeklyNewSettings(user.id);
       if (!weeklyRes?.error) {
         weeklySettings = weeklyRes?.data ?? null;
-      }
-
-      // Ghi nhớ bộ đang học để lần học tổng thể có thể chọn bộ kế tiếp.
-      if (setId && setId !== 'all') {
-        const { error: lastSetError } = await updateUserWeeklyLastSet(user.id, setId);
-        if (lastSetError && import.meta.env.DEV) {
-          console.warn('[useLearningSession] updateUserWeeklyLastSet error:', lastSetError);
-        }
       }
 
     }

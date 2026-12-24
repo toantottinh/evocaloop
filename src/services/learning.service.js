@@ -11,6 +11,7 @@ import {
   WEEKLY_NEW_SETTINGS_KEY,
   WEEKLY_NEW_MAX,
   WEEKLY_LAST_SET_KEY,
+  WEEKLY_BY_SET_DAY_KEY,
   resolveWeeklyNewSettings,
   getWeekdayLabel,
   isWeekdayToday,
@@ -32,6 +33,7 @@ export {
 export {
   WEEKLY_NEW_SETTINGS_KEY,
   WEEKLY_NEW_MAX,
+  WEEKLY_BY_SET_DAY_KEY,
   resolveWeeklyNewSettings,
   getWeekdayLabel,
   isWeekdayToday,
@@ -583,6 +585,7 @@ export async function getLearnSessionQueue(userId, options) {
   //   - Cả hai đều bị chặt thêm bởi giới hạn từ mới mỗi ngày.
   let effectiveDailyLimit = dailyNewLimit;
   let maxNewSets = null;
+  let weeklyBySetLockActive = false;
   const weeklyEnabled = weeklySettings?.enabled === true;
   const weeklyBySetToday =
     weeklyEnabled &&
@@ -604,6 +607,16 @@ export async function getLearnSessionQueue(userId, options) {
   }
 
   try {
+    if (weeklyBySetToday) {
+      const lockRes = await getUserWeeklyBySetDay(userId);
+      if (lockRes.error) throw lockRes.error;
+      if (lockRes.data?.day === getDailyDateKey()) {
+        weeklyBySetLockActive = true;
+        effectiveDailyLimit = 0;
+        maxNewSets = 0;
+      }
+    }
+
     // --- Step 1: Fetch DUE words ---
     // Normalize set scope: 'all' means no set filter (null)
     const effectiveSetId = rawSetId === 'all' ? null : rawSetId;
@@ -667,7 +680,9 @@ export async function getLearnSessionQueue(userId, options) {
     if (unlimited || finalNewLimit > 0) {
         let prioritizedSetIds = [];
         let selectedNewWords;
-        if (effectiveSetId && !weeklyBySetToday) { // Use effectiveSetId
+        if (weeklyBySetToday && !weeklyBySetLockActive && effectiveSetId) {
+            prioritizedSetIds = [effectiveSetId];
+        } else if (effectiveSetId && !weeklyBySetToday) { // Use effectiveSetId
             prioritizedSetIds = [effectiveSetId]; // Use effectiveSetId
         } else {
             // Fetch user's set priorities to order new cards
@@ -757,6 +772,21 @@ export async function getLearnSessionQueue(userId, options) {
             }
 
             const admittedNewWords = (newWords || []).filter((word) => !currentIds.has(word.id));
+            if (
+              weeklyBySetToday &&
+              !weeklyBySetLockActive &&
+              prioritizedSetIds.length === 1 &&
+              admittedNewWords.length > 0
+            ) {
+              const selectedSetId = prioritizedSetIds[0];
+              const lockRes = await updateUserWeeklyBySetDay(userId, {
+                day: getDailyDateKey(),
+                setId: selectedSetId,
+              });
+              if (lockRes.error) throw lockRes.error;
+              const lastSetRes = await updateUserWeeklyLastSet(userId, selectedSetId);
+              if (lastSetRes.error) throw lastSetRes.error;
+            }
             finalQueue = weeklyEnabled
               ? mergeWeeklyNewWords(existingQueue, admittedNewWords, sessionSize)
               : [...existingQueue, ...admittedNewWords];
@@ -1048,6 +1078,56 @@ export async function updateUserWeeklyLastSet(userId, setId) {
       .from('user_settings')
       .upsert(
         { user_id: userId, key: WEEKLY_LAST_SET_KEY, value_jsonb: setId },
+        { onConflict: 'user_id,key' }
+      );
+    return { error: error ?? null };
+  } catch (e) {
+    return { error: e };
+  }
+}
+
+/**
+ * Read the one-set-per-day lock used by the weekly "Theo bộ" mode.
+ * @param {string} userId
+ * @returns {Promise<{ data: { day: string, setId: string } | null, error: object|null }>}
+ */
+export async function getUserWeeklyBySetDay(userId) {
+  if (!userId) return { data: null, error: null };
+  try {
+    const { data, error } = await supabase
+      .from('user_settings')
+      .select('value_jsonb')
+      .eq('user_id', userId)
+      .eq('key', WEEKLY_BY_SET_DAY_KEY)
+      .maybeSingle();
+    if (error && error.code !== 'PGRST116') throw error;
+    const value = data?.value_jsonb;
+    if (!value || typeof value !== 'object') return { data: null, error: null };
+    return {
+      data: {
+        day: typeof value.day === 'string' ? value.day : null,
+        setId: value.setId != null ? String(value.setId) : null,
+      },
+      error: null,
+    };
+  } catch (e) {
+    return { data: null, error: e };
+  }
+}
+
+/**
+ * Persist the set selected for today's weekly "Theo bộ" learning.
+ * @param {string} userId
+ * @param {{ day: string, setId: string }} value
+ * @returns {Promise<{ error: object|null }>}
+ */
+export async function updateUserWeeklyBySetDay(userId, value) {
+  if (!userId) return { error: { message: 'Thiếu userId.' } };
+  try {
+    const { error } = await supabase
+      .from('user_settings')
+      .upsert(
+        { user_id: userId, key: WEEKLY_BY_SET_DAY_KEY, value_jsonb: value },
         { onConflict: 'user_id,key' }
       );
     return { error: error ?? null };
